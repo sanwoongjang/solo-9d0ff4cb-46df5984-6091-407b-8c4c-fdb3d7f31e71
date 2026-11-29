@@ -95,6 +95,45 @@
     .toast.err { border-color: #f8514988; color: #ffb3ae; }
     .section-title { margin: 28px 0 2px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .07em; }
     .foot { color: var(--muted); font-size: 12px; margin-top: 26px; font-family: var(--mono); }
+    .archive-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    select {
+      background: var(--panel-2); border: 1px solid var(--line); color: var(--text);
+      border-radius: 8px; padding: 8px 10px; font-size: 13px; font-family: var(--mono);
+    }
+    .job {
+      border: 1px solid var(--line); border-radius: 10px; margin-top: 14px;
+      background: var(--panel); overflow: hidden;
+    }
+    .job-head {
+      display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: baseline;
+      padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--panel-2);
+    }
+    .job-body { padding: 14px 16px; display: grid; gap: 12px; }
+    .bar { height: 8px; border-radius: 999px; background: #0b1015; border: 1px solid var(--line); overflow: hidden; }
+    .bar > span { display: block; height: 100%; background: linear-gradient(90deg, #1f6feb, #3fb950); width: 0; transition: width .3s; }
+    .files { display: grid; gap: 8px; }
+    .file-row {
+      display: grid; grid-template-columns: minmax(180px, 1.5fr) 92px minmax(120px, 1fr) 220px;
+      gap: 10px; align-items: center; font-family: var(--mono); font-size: 12px;
+    }
+    .file-row > .name { color: var(--text); }
+    .file-row > .state { color: var(--muted); }
+    .file-row a { color: var(--accent); text-decoration: none; }
+    .file-row a:hover { text-decoration: underline; }
+    .file-row .nodl { color: var(--muted); }
+    .tag.reported { color: var(--ok); border-color: #3fb95055; }
+    .tag.landed { color: var(--accent); border-color: #58a6ff55; }
+    .tag.hung { color: var(--warn); border-color: #d2992255; }
+    .tag.partial { color: var(--warn); border-color: #d2992255; }
+    .tag.pending { color: var(--muted); }
+    .tag.done { color: var(--ok); border-color: #3fb95055; }
+    .tag.running { color: var(--accent); border-color: #58a6ff55; }
+    .tag.interrupted { color: var(--muted); }
+    .tag.error { color: var(--bad); border-color: #f8514955; }
+    .hint { color: var(--muted); font-size: 12px; }
+    @media (max-width: 760px) {
+      .file-row { grid-template-columns: 1fr; gap: 2px; padding-bottom: 6px; border-bottom: 1px dashed var(--line); }
+    }
   </style>
 </head>
 <body>
@@ -132,6 +171,27 @@
       <div class="metric small" id="gen">gen —</div>
       <div class="sub" id="gen-sub"></div>
     </div>
+  </div>
+
+  <div class="section-title">日志归档（预置轮转批次）</div>
+  <div class="card">
+    <div class="archive-controls">
+      <label style="color:var(--muted);font-size:12px">预置批次
+        <select id="batch"></select>
+      </label>
+      <button id="btn-archive" class="primary">发起归档（重复提交仍是同一单）</button>
+      <span style="color:var(--muted);font-size:12px">失联模拟</span>
+      <button id="btn-hang-mid">压缩中途失联</button>
+      <button id="btn-hang-after">落盘后未回报时失联</button>
+      <button id="btn-hang-off">取消失联预设</button>
+    </div>
+    <div class="hint" style="margin-top:10px">
+      子进程逐份把日志压成 gzip：未写完的文件只存在于 <code>.part</code>，不可下载；完整落盘后即成为成品，页面不等待进度回报就能下载。
+      换子进程（原有探测超时自动重启）后，这批单据、进度和成品都还在；已完整落盘的成品直接复用，缺失的补做。
+      失联预设写在数据盘上，点击后由当前子进程在下一次到达对应时机时触发；若点击时该时机已过，则由自动重启后的新子进程触发。
+    </div>
+    <div id="archived-worker" class="kv" style="margin-top:10px"></div>
+    <div id="jobs"><div class="empty">尚无归档单据。选择批次后点「发起归档」。</div></div>
   </div>
 
   <div class="section-title">事件记录（新到旧）</div>
@@ -271,6 +331,133 @@ function render(data) {
   $("foot").textContent = "服务器时间 " + new Date(data.server_time * 1000).toLocaleString("zh-CN", {hour12: false});
 }
 
+function jobTagClass(status) {
+  return { done: "done", running: "running", hung: "hung", interrupted: "interrupted", error: "error", pending: "pending" }[status] || "";
+}
+const jobStatusText = { pending: "待领取", running: "压缩中", hung: "子进程失联", interrupted: "上次执行中断", error: "出错", done: "已完成" };
+const fileStateText = { pending: "待压缩", compressing: "压缩中", partial: "有残留半成品", hung: "压缩中（失联）", landed: "成品已落盘 · 未回报", reported: "已完成并回报" };
+const hangText = { mid_compress: "压缩中途失联", after_complete: "落盘后未回报时失联" };
+
+function fmtBytes(n) {
+  if (n === null || n === undefined) return "—";
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1024 / 1024).toFixed(2) + " MB";
+}
+
+function renderJob(job) {
+  const chip = `<span class="tag ${jobTagClass(job.status)}">${esc(jobStatusText[job.status] || job.status)}</span>`;
+  const hang = job.hung_at ? ` <span class="tag hung">${esc(hangText[job.hung_at] || job.hung_at)}</span>` : "";
+  const stale = job.report_stale ? ` <span class="tag late">进度来自旧子进程</span>` : "";
+  const pct = job.total ? Math.round(job.completed_count / job.total * 100) : 0;
+  const current = job.current_file
+    ? `<span>正在压缩 <b>${esc(job.current_file)}</b> ${job.current_size ? esc(fmtBytes(job.current_bytes)) + " / " + esc(fmtBytes(job.current_size)) : ""}</span>`
+    : "";
+  const fileRows = job.files.map(f => {
+    const dl = f.download_ready
+      ? `<a href="/api/archive/jobs/${encodeURIComponent(job.job_id)}/files/${encodeURIComponent(f.name)}">下载 .gz</a> <span class="tag ${f.reported_complete ? "reported" : "landed"}">${f.reused ? "复用" : (f.reported_complete ? "已回报" : "已落盘")}</span>`
+      : `<span class="nodl">不可下载</span>`;
+    const size = f.download_ready ? fmtBytes(f.artifact_size) : (f.temporary_bytes ? "临时 " + fmtBytes(f.temporary_bytes) : "—");
+    return `<div class="file-row">
+      <span class="name">${esc(f.name)}</span>
+      <span>${esc(size)}</span>
+      <span class="state">${esc(fileStateText[f.state] || f.state)}</span>
+      <span>${dl}</span>
+    </div>`;
+  }).join("");
+  return `<div class="job">
+    <div class="job-head">
+      <strong>#${esc(job.job_id)}</strong>
+      ${chip}${hang}${stale}
+      <span class="kv">
+        <span>${esc(job.label || "")}</span>
+        <span>成品 <b>${job.completed_count}/${job.total}</b></span>
+        <span>已回报 <b>${job.reported_count}</b></span>
+        <span>复用 <b>${job.reused_count}</b></span>
+        <span>子进程 <b>${job.worker_pid ? "PID " + job.worker_pid + " / gen " + job.worker_generation : "—"}</b></span>
+        <span>更新 <b>${esc(fmt(job.updated_at))}</b></span>
+      </span>
+      <button class="danger" data-reset="${esc(job.job_id)}" title="删除本单成品，便于重新演练">清空成品重做</button>
+    </div>
+    <div class="job-body">
+      <div class="bar"><span style="width:${pct}%"></span></div>
+      <div class="kv" style="color:var(--text)">${esc(job.note || "")}${current ? " " + current : ""}</div>
+      <div class="files">${fileRows}</div>
+    </div>
+  </div>`;
+}
+
+let archive = null;
+function renderArchive(data) {
+  archive = data;
+  const sel = $("batch");
+  if (sel.options.length !== data.batches.length) {
+    sel.innerHTML = data.batches.map(b => `<option value="${esc(b.id)}">${esc(b.label)} · ${b.file_count} 份 · ${esc(fmtBytes(b.total_bytes))}</option>`).join("");
+  }
+  const w = data.worker;
+  $("archived-worker").innerHTML = w && w.pid
+    ? `当前子进程 <b>PID ${esc(w.pid)}</b> · gen <b>${esc(w.generation)}</b> · ${w.alive ? "存活" : "已退出"} · 阶段 <b>${esc(w.phase || "—")}</b>`
+    : "当前没有可用的子进程";
+  const hang = data.hang;
+  const jobs = data.jobs;
+  const box = $("jobs");
+  if (!jobs.length) {
+    box.innerHTML = '<div class="empty">尚无归档单据。选择批次后点「发起归档」。</div>';
+  } else {
+    box.innerHTML = jobs.map(renderJob).join("");
+  }
+  $("btn-archive").disabled = false;
+  if (hang) {
+    $("btn-hang-off").textContent = "取消失联预设（已预设：" + (hangText[hang.at] || hang.at) + "）";
+  } else {
+    $("btn-hang-off").textContent = "取消失联预设";
+  }
+}
+
+async function refreshArchive() {
+  try {
+    const res = await fetch("/api/archive", {cache: "no-store"});
+    const data = await res.json();
+    if (!res.ok || data.ok === false) throw new Error(data.error || ("HTTP " + res.status));
+    renderArchive(data);
+  } catch (e) {
+    $("archived-worker").textContent = "归档状态获取失败：" + e.message;
+  }
+}
+
+$("btn-archive").onclick = async () => {
+  const batch_id = $("batch").value;
+  $("btn-archive").disabled = true;
+  try {
+    const data = await post("/api/archive/jobs", {batch_id});
+    toast("已提交归档单据 #" + data.job.job_id + "；重复提交仍是这一单。");
+  } catch (e) {
+    toast("发起归档失败：" + e.message, true);
+  }
+  refreshArchive();
+  setTimeout(() => { $("btn-archive").disabled = false; }, 800);
+};
+async function armHang(at, msg) {
+  try { await post("/api/archive/hang", {at}); toast(msg); }
+  catch (e) { toast("设置失联失败：" + e.message, true); }
+  refreshArchive();
+}
+$("btn-hang-mid").onclick = () => armHang("mid_compress", "已预设：下一次开始压缩文件时失联（子进程会在压缩中途停住）。");
+$("btn-hang-after").onclick = () => armHang("after_complete", "已预设：下一次成品完整落盘、尚未来得及回报时失联。");
+$("btn-hang-off").onclick = () => armHang("off", "已清除失联预设（不会打断正在进行的压缩）。");
+
+document.addEventListener("click", async (event) => {
+  const jobId = event.target.getAttribute && event.target.getAttribute("data-reset");
+  if (!jobId) return;
+  try {
+    await post("/api/archive/jobs/" + encodeURIComponent(jobId) + "/reset", {});
+    toast("已清空该单成品；子进程会自动重做整批。");
+  } catch (e) {
+    toast("清空失败：" + e.message, true);
+  }
+  refreshArchive();
+});
+
 async function refresh() {
   try {
     const res = await fetch("/api/status", {cache: "no-store"});
@@ -282,7 +469,9 @@ async function refresh() {
 }
 
 refresh();
+refreshArchive();
 setInterval(refresh, 1000);
+setInterval(refreshArchive, 1000);
 </script>
 </body>
 </html>

@@ -16,8 +16,12 @@ WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
-COPY app.py ops_controller.py sample_worker.py /app/
+COPY app.py ops_controller.py archive_jobs.py sample_worker.py /app/
 COPY templates /app/templates
+
+# Archive jobs live on a volume; the controller hands this root to the child.
+ENV ARCHIVE_DATA_ROOT=/data
+RUN mkdir -p /data
 
 EXPOSE 8000
 

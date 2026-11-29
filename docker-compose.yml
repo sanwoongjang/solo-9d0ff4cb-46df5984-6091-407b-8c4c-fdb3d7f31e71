@@ -13,6 +13,14 @@ services:
       REPORT_DELAY_MS: "0"
       RESTART_COOLDOWN_MS: "1500"
       PY_SPY_BIN: "/usr/local/bin/py-spy"
+      ARCHIVE_DATA_ROOT: "/data"
+      # Slows the sample compression so the page can show live progress;
+      # set to 0 for full speed.
+      ARCHIVE_THROTTLE_MS: "120"
+    volumes:
+      # Archive jobs and artifacts survive container restarts and are shared
+      # with the sample child process.
+      - archive-data:/data
     # py-spy attaches to a same-uid child; no extra capabilities are needed.
     # Uncomment only if your runtime denies ptrace entirely:
     # cap_add:
@@ -26,3 +34,6 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+volumes:
+  archive-data:

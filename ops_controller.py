@@ -53,6 +53,10 @@ class Config:
     restart_cooldown: float = 1.0
     startup_timeout: float = 8.0
     py_spy: str = ""
+    # Archive jobs: when set, the sample worker is started with this data root
+    # and compresses preset batches into it.  Empty disables the feature.
+    data_root: str = ""
+    archive_throttle: float = 0.0
     # Test/experiment hook.  When set, this command replaces
     # "py-spy dump --pid <pid>" (it is still bounded by the collection deadline).
     dump_command: Optional[list[str]] = None
@@ -78,6 +82,8 @@ class Config:
             report_delay=env_float("REPORT_DELAY_MS", 0.0) / 1000.0,
             restart_cooldown=env_float("RESTART_COOLDOWN_MS", 1000.0) / 1000.0,
             py_spy=os.environ.get("PY_SPY_BIN", ""),
+            data_root=os.environ.get("ARCHIVE_DATA_ROOT", ""),
+            archive_throttle=env_float("ARCHIVE_THROTTLE_MS", 0.0) / 1000.0,
             dump_command=shlex.split(override) if override else None,
         )
 
@@ -221,6 +227,22 @@ class OpsController:
         if not os.path.exists(script):
             raise OpsError(f"样例脚本不存在: {script}")
         cmd = [sys.executable, "-u", script, "--port", str(self.config.port)]
+        if self.config.data_root:
+            # The new generation picks up the same archive jobs: complete
+            # artifacts are reused and missing ones are redone.  Like the
+            # original process it also watches the on-disk hang flag, so a
+            # simulated disconnection armed by the page is still honoured if
+            # the worker is replaced before reaching the hang point.
+            cmd.extend(
+                [
+                    "--data-root",
+                    os.path.abspath(self.config.data_root),
+                    "--generation",
+                    str(generation),
+                ]
+            )
+            if self.config.archive_throttle > 0:
+                cmd.extend(["--archive-throttle", str(self.config.archive_throttle)])
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -735,6 +757,99 @@ class OpsController:
         with self._lock:
             self._report_delay = float(seconds)
         return self._report_delay
+
+    # ------------------------------------------------------------------ archive API
+    def _archive_store(self):
+        if not self.config.data_root:
+            raise OpsError("未配置归档数据目录（ARCHIVE_DATA_ROOT）")
+        # Imported lazily so the controller stays usable without the archive
+        # feature; the module itself has no Flask dependency.
+        from archive_jobs import ArchiveError, ArchiveStore
+
+        return ArchiveStore(self.config.data_root), ArchiveError
+
+    def archive_overview(self) -> dict[str, Any]:
+        store, _ = self._archive_store()
+        with self._lock:
+            instance = self._instance
+            phase = self._phase
+        return store.overview(
+            current_pid=instance.pid if instance else None,
+            current_generation=instance.generation if instance else None,
+            worker_alive=instance.proc.poll() is None if instance else None,
+            worker_phase=phase,
+        )
+
+    def archive_create(self, batch_id: str) -> dict[str, Any]:
+        store, ArchiveError = self._archive_store()
+        try:
+            manifest = store.ensure_job(batch_id)
+        except ArchiveError as exc:
+            raise OpsError(str(exc)) from exc
+        with self._lock:
+            instance = self._instance
+            current_pid = instance.pid if instance else None
+            generation = instance.generation if instance else None
+            alive = instance.proc.poll() is None if instance else None
+        return store.view(
+            manifest,
+            current_pid=current_pid,
+            current_generation=generation,
+            worker_alive=alive,
+        )
+
+    def archive_hang(self, kind: str) -> Optional[dict[str, Any]]:
+        store, ArchiveError = self._archive_store()
+        try:
+            return store.set_hang(kind)
+        except ArchiveError as exc:
+            raise OpsError(str(exc)) from exc
+
+    def archive_artifact(self, job_id: str, name: str) -> tuple[str, str]:
+        store, ArchiveError = self._archive_store()
+        try:
+            return store.artifact_for_download(job_id, name)
+        except ArchiveError as exc:
+            raise OpsError(str(exc)) from exc
+
+    def archive_reset(self, job_id: str) -> None:
+        """Remove finished artifacts so the demo can be run again.
+
+        In-progress ``.part`` files of the live child are left alone: deleting a
+        file that is still open would make the worker's final rename fail.  The
+        worker overwrites them when it redoes the file anyway.
+        """
+        store, ArchiveError = self._archive_store()
+        try:
+            manifest = store.load_manifest(job_id)
+        except ArchiveError as exc:
+            raise OpsError(str(exc)) from exc
+        job_id = manifest["job_id"]
+        state = store.read_state(job_id) or {}
+        with self._lock:
+            instance = self._instance
+            live_pid = instance.pid if instance else None
+        active_file = state.get("current") if state.get("worker_pid") == live_pid else None
+        out_dir = store.out_dir(job_id)
+        try:
+            names = os.listdir(out_dir)
+        except FileNotFoundError:
+            names = []
+        for name in names:
+            if name.endswith(".gz"):
+                try:
+                    os.unlink(os.path.join(out_dir, name))
+                except FileNotFoundError:
+                    pass
+            elif name.endswith(".part") and active_file not in name:
+                try:
+                    os.unlink(os.path.join(out_dir, name))
+                except FileNotFoundError:
+                    pass
+        try:
+            os.unlink(store.state_path(job_id))
+        except FileNotFoundError:
+            pass
 
     def status(self) -> dict[str, Any]:
         with self._lock:
